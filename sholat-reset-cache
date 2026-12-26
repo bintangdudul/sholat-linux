@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=sholat-common
+source "$SCRIPT_DIR/sholat-common"
+
 CACHE="$HOME/.cache/sholat"
 
-echo "🧹 Reset cache sholat"
+sholat_header "Reset cache sholat"
 rm -rf "$CACHE"
 
-echo "✅ Semua cache lama telah dihapus"
-echo "Sekarang jalankan: sholat-setup (atau sholat-sync untuk mengambil ulang jadwal)"
+sholat_success "Semua cache lama telah dihapus"
+sholat_info "Sekarang jalankan: sholat-setup (atau sholat-sync untuk mengambil ulang jadwal)"

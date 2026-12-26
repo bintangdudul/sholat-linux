@@ -9,10 +9,43 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=sholat-common
 source "$SCRIPT_DIR/sholat-common"
 
+MODE="text"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --html)
+            MODE="html"
+            shift
+            ;;
+        --tooltip)
+            MODE="tooltip"
+            shift
+            ;;
+        --help|-h)
+            echo "Usage: rover-mouse [--html|--tooltip]"
+            exit 0
+            ;;
+        *)
+            sholat_error "Opsi tidak dikenal: $1"
+            exit 2
+            ;;
+    esac
+done
+
+# Tooltip applet merender mainText sebagai PlainText; jangan kirim ANSI.
+if [[ "$MODE" == "tooltip" ]]; then
+    COLOR_RESET=""
+    COLOR_BOLD=""
+    COLOR_DIM=""
+    COLOR_GREEN=""
+    COLOR_YELLOW=""
+    COLOR_RED=""
+    COLOR_CYAN=""
+fi
+
 sholat_require_deps jq date || exit 1
 
 if ! sholat_load_config; then
-    echo "⛔ Jadwal sholat belum tersedia (jalankan sholat-setup)"
+    sholat_warn "Jadwal sholat belum tersedia (jalankan sholat-setup)"
     exit 0
 fi
 
@@ -22,7 +55,7 @@ TODAY="$(sholat_today)"
 NOW="$(date +%s)"
 
 DAY_JSON="$(sholat_day_json "$TODAY" 2>/dev/null)" || {
-    echo "⛔ Jadwal sholat belum tersedia"
+    sholat_warn "Jadwal sholat belum tersedia"
     exit 0
 }
 
@@ -44,18 +77,57 @@ for p in subuh dzuhur ashar maghrib isya; do
     fi
 done
 
-# ===== Fungsi untuk menandai sholat berikutnya =====
-mark() {
-    [[ "$1" == "$next" ]] && echo "▶" || echo " "
+keys=(subuh terbit dzuhur ashar maghrib isya)
+labels=(Subuh Terbit Dzuhur Ashar Maghrib Isya)
+times=("$subuh" "$terbit" "$dzuhur" "$ashar" "$maghrib" "$isya")
+
+html_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-# ===== Tampilkan jadwal =====
-echo "🕌 Jadwal Sholat Hari Ini"
-echo "────────────────────────"
+if [[ "$MODE" == "html" ]]; then
+    location_html="$(html_escape "$LOCATION_NAME, $COUNTRY · ${TIMEZONE:-sistem}")"
+    printf '<div style="font-family: monospace, monospace;">\n'
+    printf '<div><b>Jadwal Sholat Hari Ini</b></div>\n'
+    printf '<div style="color: #888888;">%s</div>\n' "$location_html"
+    printf '<table cellspacing="0" cellpadding="0" style="border-collapse: collapse; font-family: monospace, monospace;">\n'
+    for ((i = 0; i < ${#keys[@]}; i++)); do
+        key="${keys[$i]}"
+        label="${labels[$i]}"
+        time="${times[$i]}"
+        if [[ "$key" == "terbit" ]]; then
+            printf '<tr style="color: #888888; font-style: italic;"><td style="padding-right: 1em;">%s</td><td>terbit</td></tr>\n' "$time"
+        elif [[ "$key" == "$next" ]]; then
+            printf '<tr style="color: #2e9e4f; font-weight: bold;"><td style="padding-right: 1em;">%s</td><td>%s (berikutnya)</td></tr>\n' "$time" "$label"
+        else
+            printf '<tr><td style="padding-right: 1em;">%s</td><td>%s</td></tr>\n' "$time" "$label"
+        fi
+    done
+    printf '</table>\n'
+    printf '<div style="color: #888888;">Jadwal tersimpan lokal · %s</div>\n' "$TODAY"
+    printf '</div>\n'
+    exit 0
+fi
 
-printf "%s Subuh    : %s\n"   "$(mark subuh)"   "$subuh"
-printf "  Terbit   : %s\n"                   "$terbit"
-printf "%s Dzuhur   : %s\n"   "$(mark dzuhur)"  "$dzuhur"
-printf "%s Ashar    : %s\n"   "$(mark ashar)"   "$ashar"
-printf "%s Maghrib  : %s\n"   "$(mark maghrib)" "$maghrib"
-printf "%s Isya     : %s\n"   "$(mark isya)"    "$isya"
+# ===== Tampilan teks: waktu di depan agar sejajar di font proporsional =====
+sholat_header "Jadwal Sholat Hari Ini"
+sholat_meta "$LOCATION_NAME, $COUNTRY · ${TIMEZONE:-sistem}"
+sholat_separator 26
+
+for ((i = 0; i < ${#keys[@]}; i++)); do
+    key="${keys[$i]}"
+    label="${labels[$i]}"
+    time="${times[$i]}"
+
+    if [[ "$key" == "terbit" ]]; then
+        # Waktu terbit bukan awal waktu sholat: redam dengan dim + lowercase.
+        printf '  %s%s  terbit%s\n' "$COLOR_DIM" "$time" "$COLOR_RESET"
+    elif [[ "$key" == "$next" ]]; then
+        printf '  %s%s  %s (berikutnya)%s\n' "$COLOR_GREEN$COLOR_BOLD" "$time" "$label" "$COLOR_RESET"
+    else
+        printf '  %s  %s\n' "$time" "$label"
+    fi
+done
+
+echo
+sholat_meta "Jadwal tersimpan lokal · $TODAY"

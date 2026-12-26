@@ -52,7 +52,7 @@ Langkah-langkah:
    - Jika ada typo, script menampilkan daftar saran yang mungkin dimaksud
    - Pilih nomor saran, atau tekan Enter untuk mengetik ulang
 2. Zona waktu IANA otomatis terisi dari data kota, bisa diubah manual
-3. Pilih metode perhitungan (mis. `4` untuk Umm al-Qura, `20` untuk KEMENAG)
+3. Pilih metode perhitungan dari daftar ID AlAdhan terurut ascending; metode yang disarankan untuk negara terpilih ditandai, dan default mengikuti negara (`4` untuk Saudi Arabia, `20` untuk Indonesia)
 4. Pilih Asr school (`0` untuk Shafi/Maliki/Hanbali, `1` untuk Hanafi)
 5. Script akan:
     - Memvalidasi lokasi ke AlAdhan
@@ -75,7 +75,37 @@ Output contoh:
 Dzuhur • 1 jam 15 menit
 ```
 - Script tetap bekerja offline selama kalender bulan berjalan sudah tersimpan.
-- Cocok untuk widget di KDE/Plasma, Waybar, i3, atau panel Linux lainnya.
+- Output default tetap satu baris tanpa dekorasi, cocok untuk widget panel.
+- Tersedia opsi `sholat-next --verbose` untuk menampilkan lokasi, zona waktu, metode, dan tanggal.
+
+Lihat jadwal lengkap hari ini:
+```
+rover-mouse
+```
+Contoh output:
+```
+Jadwal Sholat Hari Ini
+Madinah, Saudi Arabia · Asia/Riyadh
+--------------------------
+  05:40  Subuh
+  07:03  terbit
+  12:22  Dzuhur
+  15:21  Ashar
+  17:41  Maghrib
+  19:11  Isya
+
+Jadwal tersimpan lokal · 2026-12-26
+```
+- Waktu ditempatkan di depan (`HH:MM`) agar kolom selalu sejajar, termasuk di font proporsional.
+- Baris waktu berikutnya ditandai `(berikutnya)` dengan warna/huruf tebal bila didukung.
+- `terbit` diredupkan (dim/lowercase) agar tidak terlalu mencolok karena bukan awal waktu sholat.
+- `rover-mouse --html` menghasilkan tabel HTML ber-font monospace untuk output utama applet `plasma-applet-commandoutput`.
+- `rover-mouse --tooltip` menghasilkan teks polos tanpa ANSI untuk `tooltipCommand` applet tersebut; tooltip applet merender `mainText` sebagai `PlainText` sehingga HTML/warna tidak didukung.
+
+### Tampilan & Warna
+- Warna ANSI hanya aktif di terminal interaktif; otomatis nonaktif saat output dipipe/di-redirect, `TERM=dumb`, atau `NO_COLOR` diset.
+- Tidak ada dependency styling eksternal; seluruh helper tampilan ada di `sholat-common`.
+- `sholat-sync --quiet` tetap minim output untuk cron/systemd timer.
 
 ### Sinkronisasi Berkala
 Jalankan manual:

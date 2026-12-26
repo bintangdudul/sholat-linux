@@ -94,7 +94,7 @@ log() {
 }
 
 warn() {
-    echo "$@" >&2
+    sholat_error "$*"
 }
 
 sholat_require_deps curl jq date mktemp || exit 1
@@ -365,7 +365,7 @@ fetch_and_store_month() {
         fi
 
         if (( attempt < MAX_ATTEMPTS )) && is_retryable_error "$LAST_ERR_KIND"; then
-            warn "↻ Gagal mengambil ${label} (${LAST_ERR_KIND}), mencoba ulang (${attempt}/${MAX_ATTEMPTS})..."
+            sholat_warn "Gagal mengambil ${label} (${LAST_ERR_KIND}), mencoba ulang (${attempt}/${MAX_ATTEMPTS})..."
             sleep "$RETRY_DELAY"
             continue
         fi
@@ -427,32 +427,32 @@ print_error() {
     local label="$1"
     case "$LAST_ERR_KIND" in
         LOCATION_UNRESOLVED)
-            warn "❌ [LOCATION_UNRESOLVED] AlAdhan tidak mengenali lokasi \"${LOCATION_NAME}, ${COUNTRY}\"."
-            warn "   Kemungkinan nama kota/negara kurang lengkap atau typo. Jalankan sholat-setup untuk memilih dari saran."
+            sholat_error "[LOCATION_UNRESOLVED] AlAdhan tidak mengenali lokasi \"${LOCATION_NAME}, ${COUNTRY}\"."
+            sholat_warn "  Kemungkinan nama kota/negara kurang lengkap atau typo. Jalankan sholat-setup untuk memilih dari saran."
             ;;
         NETWORK_ERROR|TIMEOUT)
-            warn "❌ [${LAST_ERR_KIND}] Gagal menghubungi AlAdhan untuk ${label}: ${LAST_ERR_MSG}"
+            sholat_error "[${LAST_ERR_KIND}] Gagal menghubungi AlAdhan untuk ${label}: ${LAST_ERR_MSG}"
             ;;
         API_HTTP_ERROR|API_SERVER_ERROR)
-            warn "❌ [${LAST_ERR_KIND}] API error saat mengambil ${label}: ${LAST_ERR_MSG}"
+            sholat_error "[${LAST_ERR_KIND}] API error saat mengambil ${label}: ${LAST_ERR_MSG}"
             ;;
         API_RESPONSE_INVALID)
-            warn "❌ [API_RESPONSE_INVALID] Respons AlAdhan tidak valid untuk ${label}: ${LAST_ERR_MSG}"
+            sholat_error "[API_RESPONSE_INVALID] Respons AlAdhan tidak valid untuk ${label}: ${LAST_ERR_MSG}"
             ;;
         NORMALIZATION_ERROR)
-            warn "❌ [NORMALIZATION_ERROR] ${LAST_ERR_MSG}"
+            sholat_error "[NORMALIZATION_ERROR] ${LAST_ERR_MSG}"
             ;;
         INCOMPLETE_MONTH)
-            warn "❌ [INCOMPLETE_MONTH] ${LAST_ERR_MSG}"
+            sholat_error "[INCOMPLETE_MONTH] ${LAST_ERR_MSG}"
             ;;
         STORAGE_ERROR)
-            warn "❌ [STORAGE_ERROR] ${LAST_ERR_MSG}"
+            sholat_error "[STORAGE_ERROR] ${LAST_ERR_MSG}"
             ;;
         CONFIG_ERROR)
-            warn "❌ [CONFIG_ERROR] ${LAST_ERR_MSG}"
+            sholat_error "[CONFIG_ERROR] ${LAST_ERR_MSG}"
             ;;
         *)
-            warn "❌ [${LAST_ERR_KIND:-ERROR}] ${LAST_ERR_MSG:-Gagal mengambil ${label}}"
+            sholat_error "[${LAST_ERR_KIND:-ERROR}] ${LAST_ERR_MSG:-Gagal mengambil ${label}}"
             ;;
     esac
 }
@@ -460,13 +460,21 @@ print_error() {
 # ---------------------------------------------------------
 # Loop sinkronisasi
 # ---------------------------------------------------------
+if (( ! QUIET )); then
+    sholat_header "Sinkronisasi Jadwal Sholat"
+    printf '  %-9s: %s, %s\n' "Lokasi" "$LOCATION_NAME" "$COUNTRY"
+    printf '  %-9s: %s\n' "Provider" "${PROVIDER:-aladhan}"
+    printf '  %-9s: %s bulan\n' "Rentang" "$MONTHS"
+    sholat_separator
+fi
+
 base_year="$(sholat_date +%Y)"
 base_month="$(sholat_date +%m)"
 start_date="${base_year}-${base_month}-01"
 
 marker="$CACHE_BASE/.sync-failed"
 mkdir -p "$CACHE_BASE" || {
-    warn "❌ [STORAGE_ERROR] Tidak dapat membuat direktori cache $CACHE_BASE"
+    sholat_error "[STORAGE_ERROR] Tidak dapat membuat direktori cache $CACHE_BASE"
     exit "$EXIT_STORAGE"
 }
 
@@ -476,9 +484,14 @@ if (( ! FORCE )) && [[ -f "$marker" ]]; then
     now="$(date +%s)"
     if [[ "$last_fail" =~ ^[0-9]+$ ]] && (( now - last_fail < COOLDOWN )); then
         skip_network=1
-        log "⏳ Kegagalan jaringan sebelumnya masih dalam cooldown; memakai cache lokal."
+        log "Kegagalan jaringan sebelumnya masih dalam cooldown; memakai cache lokal."
     fi
 fi
+
+available=0
+downloaded=0
+failed=0
+skipped=0
 
 for ((i = 0; i < MONTHS; i++)); do
     read -r year month < <(sholat_date -d "$start_date +${i} month" "+%Y %m")
@@ -486,19 +499,24 @@ for ((i = 0; i < MONTHS; i++)); do
     file="$(sholat_month_file "$year" "$month")"
 
     if (( ! FORCE )) && sholat_month_valid "$file" "$year" "$month"; then
-        log "✓ ${label} sudah tersedia"
+        available=$((available + 1))
+        log "[OK] ${label}  Sudah tersedia"
         continue
     fi
 
     if (( skip_network )); then
-        log "⏳ ${label} dilewati (cooldown)"
+        skipped=$((skipped + 1))
+        log "[--] ${label}  Dilewati (cooldown)"
         continue
     fi
 
     if fetch_and_store_month "$year" "$month"; then
         rm -f "$marker"
-        log "⬇ ${label} tersimpan"
+        downloaded=$((downloaded + 1))
+        log "[OK] ${label}  Diunduh"
     else
+        failed=$((failed + 1))
+        log "[!!] ${label}  ${LAST_ERR_KIND}"
         print_error "$label"
         if is_network_failure "$LAST_ERR_KIND"; then
             date +%s > "$marker"
@@ -507,18 +525,28 @@ for ((i = 0; i < MONTHS; i++)); do
     fi
 done
 
+if (( ! QUIET )); then
+    sholat_section "Ringkasan"
+    printf '  %-11s: %d bulan\n' "Tersedia" "$available"
+    printf '  %-11s: %d bulan\n' "Diunduh" "$downloaded"
+    printf '  %-11s: %d bulan\n' "Gagal" "$failed"
+    if (( skipped > 0 )); then
+        printf '  %-11s: %d bulan\n' "Dilewati" "$skipped"
+    fi
+fi
+
 current_file="$(sholat_month_file "$base_year" "$base_month")"
 if [[ -n "$LAST_ERR_KIND" ]] && (( LAST_ERR_CODE != 0 )); then
     if sholat_month_valid "$current_file" "$base_year" "$base_month"; then
-        log "ℹ Cache bulan berjalan tetap tersedia dan tidak diubah"
+        log "Cache bulan berjalan tetap tersedia dan tidak diubah"
     fi
     exit "$LAST_ERR_CODE"
 fi
 
 if sholat_month_valid "$current_file" "$base_year" "$base_month"; then
-    log "✅ Jadwal bulan berjalan tersedia secara lokal"
+    log "Jadwal bulan berjalan tersedia secara lokal"
     exit 0
 fi
 
-warn "⛔ Jadwal bulan berjalan belum tersedia"
+sholat_error "Jadwal bulan berjalan belum tersedia"
 exit "$EXIT_DATA"

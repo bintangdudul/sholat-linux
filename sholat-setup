@@ -14,8 +14,7 @@ sholat_require_deps curl jq date mktemp || exit 1
 SUGGEST_AVAILABLE=1
 if ! sholat_data_file >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
     SUGGEST_AVAILABLE=0
-    echo "⚠ Indeks lokasi lokal tidak tersedia; saran typo dinonaktifkan."
-    echo
+    sholat_warn "Indeks lokasi lokal tidak tersedia; saran typo dinonaktifkan."
 fi
 
 SELECTED_COUNTRY=""
@@ -30,7 +29,7 @@ prompt_country() {
         IFS= read -rp "Negara (contoh: Saudi Arabia): " raw || { echo; exit 1; }
         query="$(sholat_trim "$raw")"
         if [[ -z "$query" ]]; then
-            echo "❌ Negara tidak boleh kosong"
+            sholat_error "Negara tidak boleh kosong"
             continue
         fi
 
@@ -42,7 +41,7 @@ prompt_country() {
         mapfile -t suggestions < <(sholat_suggest country "$query" "" 5 2>/dev/null || true)
 
         if (( ${#suggestions[@]} == 0 )); then
-            echo "⚠ Tidak ada saran negara untuk \"$query\"."
+            sholat_warn "Tidak ada saran negara untuk \"$query\"."
             IFS= read -rp "Tetap gunakan \"$query\"? [y/N]: " choice || { echo; exit 1; }
             if [[ "$choice" =~ ^[Yy]$ ]]; then
                 SELECTED_COUNTRY="$query"
@@ -64,7 +63,7 @@ prompt_country() {
         fi
 
         echo
-        echo "Mungkin maksud Anda:"
+        printf '%sMungkin maksud Anda:%s\n' "$COLOR_BOLD" "$COLOR_RESET"
         for ((i = 0; i < ${#suggestions[@]}; i++)); do
             printf "  %d) %s\n" "$((i + 1))" "${suggestions[$i]}"
         done
@@ -76,7 +75,7 @@ prompt_country() {
         elif [[ -z "$choice" ]]; then
             continue
         else
-            echo "Pilihan tidak valid."
+            sholat_error "Pilihan tidak valid"
             continue
         fi
     done
@@ -91,7 +90,7 @@ prompt_city() {
         IFS= read -rp "Kota (contoh: Madinah): " raw || { echo; exit 1; }
         query="$(sholat_trim "$raw")"
         if [[ -z "$query" ]]; then
-            echo "❌ Nama kota tidak boleh kosong"
+            sholat_error "Nama kota tidak boleh kosong"
             continue
         fi
 
@@ -104,7 +103,7 @@ prompt_city() {
         mapfile -t suggestions < <(sholat_suggest city "$query" "$country" 5 2>/dev/null || true)
 
         if (( ${#suggestions[@]} == 0 )); then
-            echo "⚠ Tidak ada saran kota untuk \"$query\" di $country."
+            sholat_warn "Tidak ada saran kota untuk \"$query\" di $country."
             IFS= read -rp "Tetap gunakan \"$query\"? [y/N]: " choice || { echo; exit 1; }
             if [[ "$choice" =~ ^[Yy]$ ]]; then
                 SELECTED_CITY="$query"
@@ -128,7 +127,7 @@ prompt_city() {
         fi
 
         echo
-        echo "Mungkin maksud Anda:"
+        printf '%sMungkin maksud Anda:%s\n' "$COLOR_BOLD" "$COLOR_RESET"
         for ((i = 0; i < ${#suggestions[@]}; i++)); do
             IFS=$'\t' read -r city ctry tz <<< "${suggestions[$i]}"
             printf "  %d) %s (%s) — %s\n" "$((i + 1))" "$city" "$ctry" "$tz"
@@ -141,7 +140,7 @@ prompt_city() {
         elif [[ -z "$choice" ]]; then
             continue
         else
-            echo "Pilihan tidak valid."
+            sholat_error "Pilihan tidak valid"
             continue
         fi
     done
@@ -162,18 +161,36 @@ prompt_timezone() {
     fi
 }
 
+recommended_method_for_country() {
+    case "${1,,}" in
+        "saudi arabia") printf '4' ;;
+        "indonesia") printf '20' ;;
+    esac
+}
+
+print_method_option() {
+    local id="$1" label="$2" recommended="$3" marker=""
+    if [[ -n "$recommended" && "$id" == "$recommended" ]]; then
+        marker="  [disarankan untuk $SELECTED_COUNTRY]"
+    fi
+    printf '  %2d  %s%s\n' "$id" "$label" "$marker"
+}
+
 prompt_method() {
-    local raw default="${METHOD:-4}"
+    local raw recommended default
+    recommended="$(recommended_method_for_country "$SELECTED_COUNTRY")"
+    default="${METHOD:-${recommended:-4}}"
 
     echo
-    echo "Metode perhitungan AlAdhan (contoh):"
-    echo "  4  Umm al-Qura (Saudi Arabia)"
-    echo "  20 KEMENAG (Indonesia)"
-    echo "  3  Muslim World League"
-    echo "  2  ISNA (North America)"
-    echo "  8  Gulf Region"
-    echo "  1  University of Islamic Sciences, Karachi"
-    echo "  0  Shia Ithna-Ashari"
+    printf '%sPilihan metode perhitungan AlAdhan (urut ID):%s\n' "$COLOR_BOLD" "$COLOR_RESET"
+    print_method_option 0  "Shia Ithna-Ashari" "$recommended"
+    print_method_option 1  "University of Islamic Sciences, Karachi" "$recommended"
+    print_method_option 2  "ISNA (North America)" "$recommended"
+    print_method_option 3  "Muslim World League" "$recommended"
+    print_method_option 4  "Umm al-Qura (Saudi Arabia)" "$recommended"
+    print_method_option 8  "Gulf Region" "$recommended"
+    print_method_option 20 "KEMENAG (Indonesia)" "$recommended"
+    sholat_meta "Masukkan ID metode (bukan nomor urut)."
 
     while true; do
         IFS= read -rp "Metode perhitungan [$default]: " raw || { echo; exit 1; }
@@ -183,7 +200,7 @@ prompt_method() {
             METHOD="$raw"
             break
         fi
-        echo "❌ Metode harus berupa angka"
+        sholat_error "Metode harus berupa angka"
     done
 }
 
@@ -198,13 +215,14 @@ prompt_school() {
             SCHOOL="$raw"
             break
         fi
-        echo "❌ Asr school harus 0 atau 1"
+        sholat_error "Asr school harus 0 atau 1"
     done
 }
 
-echo "🕌 Setup lokasi sholat"
+sholat_header "Setup lokasi sholat"
+sholat_meta "Pilih lokasi, zona waktu, dan metode perhitungan"
 
-mkdir -p "$(dirname "$CFG")" || { echo "❌ Gagal membuat direktori config"; exit 1; }
+mkdir -p "$(dirname "$CFG")" || { sholat_error "Gagal membuat direktori config"; exit 1; }
 TMPCFG="$(mktemp "$(dirname "$CFG")/.config.XXXXXX")" || exit 1
 trap 'rm -f "${TMPCFG:-}"' EXIT
 
@@ -220,17 +238,27 @@ write_tmp_config() {
 }
 
 while true; do
-    echo
+    sholat_section "Langkah 1/4 · Lokasi domisili"
     prompt_country
     prompt_city "$SELECTED_COUNTRY"
+
+    sholat_section "Langkah 2/4 · Zona waktu"
     prompt_timezone
+
+    sholat_section "Langkah 3/4 · Metode perhitungan"
     prompt_method
     prompt_school
+
+    sholat_section "Langkah 4/4 · Ringkasan"
+    printf '  %-12s: %s, %s\n' "Lokasi" "$SELECTED_CITY" "$SELECTED_COUNTRY"
+    printf '  %-12s: %s\n' "Zona waktu" "${SELECTED_TIMEZONE:-otomatis}"
+    printf '  %-12s: %s\n' "Metode" "$METHOD"
+    printf '  %-12s: %s\n' "Asr school" "$SCHOOL"
 
     while true; do
         write_tmp_config
         echo
-        echo "📥 Mengunduh kalender 12 bulan untuk $SELECTED_CITY, $SELECTED_COUNTRY ..."
+        sholat_info "Mengunduh kalender 12 bulan untuk $SELECTED_CITY, $SELECTED_COUNTRY ..."
 
         SHOLAT_SYNC_COOLDOWN=0 SHOLAT_RETRY_DELAY=0 SHOLAT_CFG="$TMPCFG" \
             "$SCRIPT_DIR/sholat-sync" --months 12
@@ -245,23 +273,23 @@ while true; do
         case "$sync_rc" in
             4)
                 echo
-                echo "❌ AlAdhan tidak mengenali \"$SELECTED_CITY, $SELECTED_COUNTRY\"."
-                echo "   Silakan pilih ulang negara dan kota dari saran."
+                sholat_error "AlAdhan tidak mengenali \"$SELECTED_CITY, $SELECTED_COUNTRY\"."
+                sholat_info "Silakan pilih ulang negara dan kota dari saran."
                 continue 2
                 ;;
             5)
                 echo
-                echo "❌ Gagal terhubung ke AlAdhan. Periksa koneksi internet."
+                sholat_error "Gagal terhubung ke AlAdhan. Periksa koneksi internet."
                 IFS= read -rp "Coba lagi? [Y/n]: " retry || { echo; exit 1; }
                 if [[ "$retry" =~ ^[Nn]$ ]]; then
-                    echo "Konfigurasi lama tidak diubah."
+                    sholat_info "Konfigurasi lama tidak diubah."
                     exit 1
                 fi
                 continue
                 ;;
             *)
                 echo
-                echo "❌ Sinkronisasi gagal (kode $sync_rc). Konfigurasi lama tidak diubah."
+                sholat_error "Sinkronisasi gagal (kode $sync_rc). Konfigurasi lama tidak diubah."
                 IFS= read -rp "Coba lagi? [y/N]: " retry || { echo; exit 1; }
                 if [[ "$retry" =~ ^[Yy]$ ]]; then
                     continue
@@ -297,12 +325,12 @@ fi
 } > "$TMPCFG"
 
 if ! mv -f "$TMPCFG" "$CFG"; then
-    echo "❌ Gagal menyimpan config ke $CFG"
+    sholat_error "Gagal menyimpan config ke $CFG"
     exit 1
 fi
 trap - EXIT
 
 echo
-echo "✔ Lokasi disimpan: $LOCATION_NAME, $COUNTRY"
-echo "✔ Metode: $CALCULATION_METHOD • Asr school: $ASR_SCHOOL • Zona waktu: ${TIMEZONE:-sistem}"
-echo "🎉 Siap! Jadwal tersimpan lokal untuk 12 bulan ke depan."
+sholat_success "Lokasi disimpan: $LOCATION_NAME, $COUNTRY"
+sholat_success "Metode: $CALCULATION_METHOD · Asr school: $ASR_SCHOOL · Zona waktu: ${TIMEZONE:-sistem}"
+sholat_success "Siap! Jadwal tersimpan lokal untuk 12 bulan ke depan."

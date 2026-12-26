@@ -99,6 +99,64 @@ sholat_trim() {
     printf '%s' "$1" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g'
 }
 
+# ---------------------------------------------------------
+# Presentasi CLI (ANSI, aman untuk pipe/NO_COLOR)
+# ---------------------------------------------------------
+sholat_color_init() {
+    if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+        COLOR_RESET=$'\033[0m'
+        COLOR_BOLD=$'\033[1m'
+        COLOR_DIM=$'\033[2m'
+        COLOR_GREEN=$'\033[32m'
+        COLOR_YELLOW=$'\033[33m'
+        COLOR_RED=$'\033[31m'
+        COLOR_CYAN=$'\033[36m'
+    else
+        COLOR_RESET=""
+        COLOR_BOLD=""
+        COLOR_DIM=""
+        COLOR_GREEN=""
+        COLOR_YELLOW=""
+        COLOR_RED=""
+        COLOR_CYAN=""
+    fi
+}
+
+sholat_header() {
+    printf '%s%s%s\n' "$COLOR_BOLD" "$*" "$COLOR_RESET"
+}
+
+sholat_section() {
+    printf '\n%s%s%s\n' "$COLOR_CYAN$COLOR_BOLD" "$*" "$COLOR_RESET"
+}
+
+sholat_separator() {
+    local width="${1:-32}"
+    printf '%s%s%s\n' "$COLOR_DIM" "$(printf '%*s' "$width" '' | tr ' ' '-')" "$COLOR_RESET"
+}
+
+sholat_meta() {
+    printf '%s%s%s\n' "$COLOR_DIM" "$*" "$COLOR_RESET"
+}
+
+sholat_success() {
+    printf '%s✓%s %s\n' "$COLOR_GREEN" "$COLOR_RESET" "$*"
+}
+
+sholat_info() {
+    printf '%sℹ%s %s\n' "$COLOR_CYAN" "$COLOR_RESET" "$*"
+}
+
+sholat_warn() {
+    printf '%s!%s %s\n' "$COLOR_YELLOW" "$COLOR_RESET" "$*" >&2
+}
+
+sholat_error() {
+    printf '%s✗%s %s\n' "$COLOR_RED" "$COLOR_RESET" "$*" >&2
+}
+
+sholat_color_init
+
 sholat_data_file() {
     local candidate
     if [[ -n "${SHOLAT_DATA_FILE:-}" && -f "$SHOLAT_DATA_FILE" ]]; then

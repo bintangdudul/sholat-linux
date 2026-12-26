@@ -9,6 +9,24 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=sholat-common
 source "$SCRIPT_DIR/sholat-common"
 
+VERBOSE=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verbose|-v)
+            VERBOSE=1
+            shift
+            ;;
+        --help|-h)
+            echo "Usage: sholat-next [--verbose]"
+            exit 0
+            ;;
+        *)
+            sholat_error "Opsi tidak dikenal: $1"
+            exit 2
+            ;;
+    esac
+done
+
 sholat_require_deps jq date || exit 1
 
 if ! sholat_load_config; then
@@ -23,7 +41,11 @@ NOW="$(date +%s)"
 NOTIF_DIR="$CACHE_BASE/notified/$(sholat_location_slug)"
 
 DAY_JSON="$(sholat_day_json "$TODAY" 2>/dev/null)" || {
-    echo "⛔ Jadwal belum tersedia"
+    if (( VERBOSE )); then
+        sholat_warn "Jadwal belum tersedia untuk $TODAY"
+    else
+        echo "⛔ Jadwal belum tersedia"
+    fi
     exit 0
 }
 
@@ -66,6 +88,7 @@ done
 # ===============================
 # ESTIMASI SHOLAT TERDEKAT
 # ===============================
+next_line=""
 for name in Subuh Terbit Dzuhur Ashar Maghrib Isya; do
     t="${prayers[$name]}"
     ts="$(sholat_date -d "$TODAY $t" +%s 2>/dev/null)" || continue
@@ -77,11 +100,25 @@ for name in Subuh Terbit Dzuhur Ashar Maghrib Isya; do
     menit=$(((diff % 3600) / 60))
 
     if [[ $jam -gt 0 ]]; then
-        echo "$name • $jam jam $menit menit"
+        next_line="$name • $jam jam $menit menit"
     else
-        echo "$name • $menit menit"
+        next_line="$name • $menit menit"
     fi
-    exit 0
+    break
 done
 
-echo "Semua sholat hari ini sudah lewat"
+if [[ -z "$next_line" ]]; then
+    next_line="Semua sholat hari ini sudah lewat"
+fi
+
+if (( VERBOSE )); then
+    sholat_header "Jadwal Sholat"
+    printf '%-11s: %s, %s\n' "Lokasi" "$LOCATION_NAME" "$COUNTRY"
+    printf '%-11s: %s\n' "Zona waktu" "${TIMEZONE:-sistem}"
+    printf '%-11s: %s · Asr school %s\n' "Metode" "$CALCULATION_METHOD" "$ASR_SCHOOL"
+    printf '%-11s: %s\n' "Tanggal" "$TODAY"
+    sholat_separator
+    printf '%s%s%s\n' "$COLOR_BOLD" "$next_line" "$COLOR_RESET"
+else
+    printf '%s\n' "$next_line"
+fi
