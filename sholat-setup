@@ -1,90 +1,308 @@
 #!/usr/bin/env bash
-
 # =======================================
-# Script setup kota sholat final
+# Script setup lokasi sholat
 # =======================================
 
-CFG="$HOME/.config/sholat/config"
-CACHE="$HOME/.cache/sholat"
-API="https://api.myquran.com/v2/sholat/kota/cari"
+set -u
 
-# ======== Cek dependency =========
-for cmd in curl jq date; do
-    command -v $cmd >/dev/null || { echo "$cmd belum terinstall"; exit 1; }
-done
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=sholat-common
+source "$SCRIPT_DIR/sholat-common"
 
-# ======== Fungsi reset cache =========
-reset_cache() {
-    if [[ -d "$CACHE" ]]; then
-        rm -rf "$CACHE"/*
-        echo "🧹 Cache lama dihapus karena kota diganti"
+sholat_require_deps curl jq date mktemp || exit 1
+
+SUGGEST_AVAILABLE=1
+if ! sholat_data_file >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
+    SUGGEST_AVAILABLE=0
+    echo "⚠ Indeks lokasi lokal tidak tersedia; saran typo dinonaktifkan."
+    echo
+fi
+
+SELECTED_COUNTRY=""
+SELECTED_CITY=""
+SELECTED_TIMEZONE=""
+
+prompt_country() {
+    local raw query suggestion exact i choice
+    local -a suggestions=()
+
+    while true; do
+        IFS= read -rp "Negara (contoh: Saudi Arabia): " raw || { echo; exit 1; }
+        query="$(sholat_trim "$raw")"
+        if [[ -z "$query" ]]; then
+            echo "❌ Negara tidak boleh kosong"
+            continue
+        fi
+
+        if (( ! SUGGEST_AVAILABLE )); then
+            SELECTED_COUNTRY="$query"
+            return 0
+        fi
+
+        mapfile -t suggestions < <(sholat_suggest country "$query" "" 5 2>/dev/null || true)
+
+        if (( ${#suggestions[@]} == 0 )); then
+            echo "⚠ Tidak ada saran negara untuk \"$query\"."
+            IFS= read -rp "Tetap gunakan \"$query\"? [y/N]: " choice || { echo; exit 1; }
+            if [[ "$choice" =~ ^[Yy]$ ]]; then
+                SELECTED_COUNTRY="$query"
+                return 0
+            fi
+            continue
+        fi
+
+        exact=""
+        for suggestion in "${suggestions[@]}"; do
+            if [[ "${suggestion,,}" == "${query,,}" ]]; then
+                exact="$suggestion"
+                break
+            fi
+        done
+        if [[ -n "$exact" ]]; then
+            SELECTED_COUNTRY="$exact"
+            return 0
+        fi
+
+        echo
+        echo "Mungkin maksud Anda:"
+        for ((i = 0; i < ${#suggestions[@]}; i++)); do
+            printf "  %d) %s\n" "$((i + 1))" "${suggestions[$i]}"
+        done
+        IFS= read -rp "Pilih nomor, atau tekan Enter untuk mengetik ulang: " choice || { echo; exit 1; }
+
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#suggestions[@]} )); then
+            SELECTED_COUNTRY="${suggestions[$((choice - 1))]}"
+            return 0
+        elif [[ -z "$choice" ]]; then
+            continue
+        else
+            echo "Pilihan tidak valid."
+            continue
+        fi
+    done
+}
+
+prompt_city() {
+    local country="$1"
+    local raw query suggestion exact i choice city ctry tz
+    local -a suggestions=()
+
+    while true; do
+        IFS= read -rp "Kota (contoh: Madinah): " raw || { echo; exit 1; }
+        query="$(sholat_trim "$raw")"
+        if [[ -z "$query" ]]; then
+            echo "❌ Nama kota tidak boleh kosong"
+            continue
+        fi
+
+        if (( ! SUGGEST_AVAILABLE )); then
+            SELECTED_CITY="$query"
+            SELECTED_TIMEZONE=""
+            return 0
+        fi
+
+        mapfile -t suggestions < <(sholat_suggest city "$query" "$country" 5 2>/dev/null || true)
+
+        if (( ${#suggestions[@]} == 0 )); then
+            echo "⚠ Tidak ada saran kota untuk \"$query\" di $country."
+            IFS= read -rp "Tetap gunakan \"$query\"? [y/N]: " choice || { echo; exit 1; }
+            if [[ "$choice" =~ ^[Yy]$ ]]; then
+                SELECTED_CITY="$query"
+                SELECTED_TIMEZONE=""
+                return 0
+            fi
+            continue
+        fi
+
+        exact=""
+        for suggestion in "${suggestions[@]}"; do
+            IFS=$'\t' read -r city ctry tz <<< "$suggestion"
+            if [[ "${city,,}" == "${query,,}" ]]; then
+                exact="$suggestion"
+                break
+            fi
+        done
+        if [[ -n "$exact" ]]; then
+            IFS=$'\t' read -r SELECTED_CITY SELECTED_COUNTRY SELECTED_TIMEZONE <<< "$exact"
+            return 0
+        fi
+
+        echo
+        echo "Mungkin maksud Anda:"
+        for ((i = 0; i < ${#suggestions[@]}; i++)); do
+            IFS=$'\t' read -r city ctry tz <<< "${suggestions[$i]}"
+            printf "  %d) %s (%s) — %s\n" "$((i + 1))" "$city" "$ctry" "$tz"
+        done
+        IFS= read -rp "Pilih nomor, atau tekan Enter untuk mengetik ulang: " choice || { echo; exit 1; }
+
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#suggestions[@]} )); then
+            IFS=$'\t' read -r SELECTED_CITY SELECTED_COUNTRY SELECTED_TIMEZONE <<< "${suggestions[$((choice - 1))]}"
+            return 0
+        elif [[ -z "$choice" ]]; then
+            continue
+        else
+            echo "Pilihan tidak valid."
+            continue
+        fi
+    done
+}
+
+METHOD=""
+SCHOOL=""
+
+prompt_timezone() {
+    local raw
+    if [[ -n "$SELECTED_TIMEZONE" ]]; then
+        IFS= read -rp "Zona waktu IANA [$SELECTED_TIMEZONE]: " raw || { echo; exit 1; }
+        raw="$(sholat_trim "$raw")"
+        SELECTED_TIMEZONE="${raw:-$SELECTED_TIMEZONE}"
+    else
+        IFS= read -rp "Zona waktu IANA, mis. Asia/Riyadh (kosongkan untuk otomatis): " raw || { echo; exit 1; }
+        SELECTED_TIMEZONE="$(sholat_trim "$raw")"
     fi
 }
 
-# ======== Fungsi prefetch =========
-prefetch_cache() {
-    local DAYS=30
-    echo "📥 Prefetch jadwal sholat $DAYS hari ke depan untuk kota baru..."
-    for ((i=0;i<DAYS;i++)); do
-        DATE=$(date -d "+$i day" +%Y-%m-%d)
-        YEAR_MONTH=$(date -d "$DATE" +%Y-%m)
-        CACHE_DIR="$CACHE/$YEAR_MONTH"
-        CACHE_FILE="$CACHE_DIR/$DATE.json"
+prompt_method() {
+    local raw default="${METHOD:-4}"
 
-        mkdir -p "$CACHE_DIR"
+    echo
+    echo "Metode perhitungan AlAdhan (contoh):"
+    echo "  4  Umm al-Qura (Saudi Arabia)"
+    echo "  20 KEMENAG (Indonesia)"
+    echo "  3  Muslim World League"
+    echo "  2  ISNA (North America)"
+    echo "  8  Gulf Region"
+    echo "  1  University of Islamic Sciences, Karachi"
+    echo "  0  Shia Ithna-Ashari"
 
-        # Skip jika sudah ada
-        [[ -f "$CACHE_FILE" ]] && continue
-
-        DATA=$(curl -fsS --connect-timeout 2 --max-time 5 \
-            "https://api.myquran.com/v2/sholat/jadwal/$CITY_ID/$DATE" 2>/dev/null)
-
-        if echo "$DATA" | jq -e '.status == true' >/dev/null 2>&1; then
-            echo "$DATA" | jq '.data.jadwal | {subuh, terbit, dzuhur, ashar, maghrib, isya}' \
-                > "$CACHE_FILE"
+    while true; do
+        IFS= read -rp "Metode perhitungan [$default]: " raw || { echo; exit 1; }
+        raw="${raw:-$default}"
+        raw="$(sholat_trim "$raw")"
+        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+            METHOD="$raw"
+            break
         fi
+        echo "❌ Metode harus berupa angka"
     done
-    echo "✅ Prefetch selesai"
 }
 
-# ======== Input kota =========
-read -rp "Masukkan nama kota (contoh: Sleman, Bandung): " QUERY
+prompt_school() {
+    local raw default="${SCHOOL:-0}"
 
-DATA=$(curl -s "$API/$QUERY")
-COUNT=$(echo "$DATA" | jq '.data | length')
+    while true; do
+        IFS= read -rp "Asr school (0=Shafi/Maliki/Hanbali, 1=Hanafi) [$default]: " raw || { echo; exit 1; }
+        raw="${raw:-$default}"
+        raw="$(sholat_trim "$raw")"
+        if [[ "$raw" == "0" || "$raw" == "1" ]]; then
+            SCHOOL="$raw"
+            break
+        fi
+        echo "❌ Asr school harus 0 atau 1"
+    done
+}
 
-if [[ $COUNT -eq 0 ]]; then
-    echo "❌ Kota tidak ditemukan"
-    exit 1
+echo "🕌 Setup lokasi sholat"
+
+mkdir -p "$(dirname "$CFG")" || { echo "❌ Gagal membuat direktori config"; exit 1; }
+TMPCFG="$(mktemp "$(dirname "$CFG")/.config.XXXXXX")" || exit 1
+trap 'rm -f "${TMPCFG:-}"' EXIT
+
+write_tmp_config() {
+    {
+        printf 'PROVIDER=%q\n' "aladhan"
+        printf 'LOCATION_NAME=%q\n' "$SELECTED_CITY"
+        printf 'COUNTRY=%q\n' "$SELECTED_COUNTRY"
+        printf 'TIMEZONE=%q\n' "$SELECTED_TIMEZONE"
+        printf 'CALCULATION_METHOD=%q\n' "$METHOD"
+        printf 'ASR_SCHOOL=%q\n' "$SCHOOL"
+    } > "$TMPCFG"
+}
+
+while true; do
+    echo
+    prompt_country
+    prompt_city "$SELECTED_COUNTRY"
+    prompt_timezone
+    prompt_method
+    prompt_school
+
+    while true; do
+        write_tmp_config
+        echo
+        echo "📥 Mengunduh kalender 12 bulan untuk $SELECTED_CITY, $SELECTED_COUNTRY ..."
+
+        SHOLAT_SYNC_COOLDOWN=0 SHOLAT_RETRY_DELAY=0 SHOLAT_CFG="$TMPCFG" \
+            "$SCRIPT_DIR/sholat-sync" --months 12
+        sync_rc=$?
+
+        if (( sync_rc == 0 )); then
+            break
+        fi
+
+        rm -f "$TMPCFG"
+
+        case "$sync_rc" in
+            4)
+                echo
+                echo "❌ AlAdhan tidak mengenali \"$SELECTED_CITY, $SELECTED_COUNTRY\"."
+                echo "   Silakan pilih ulang negara dan kota dari saran."
+                continue 2
+                ;;
+            5)
+                echo
+                echo "❌ Gagal terhubung ke AlAdhan. Periksa koneksi internet."
+                IFS= read -rp "Coba lagi? [Y/n]: " retry || { echo; exit 1; }
+                if [[ "$retry" =~ ^[Nn]$ ]]; then
+                    echo "Konfigurasi lama tidak diubah."
+                    exit 1
+                fi
+                continue
+                ;;
+            *)
+                echo
+                echo "❌ Sinkronisasi gagal (kode $sync_rc). Konfigurasi lama tidak diubah."
+                IFS= read -rp "Coba lagi? [y/N]: " retry || { echo; exit 1; }
+                if [[ "$retry" =~ ^[Yy]$ ]]; then
+                    continue
+                fi
+                exit 1
+                ;;
+        esac
+    done
+    break
+done
+
+# Ambil timezone hasil resolusi AlAdhan bila pengguna mengosongkannya.
+# shellcheck disable=SC1090
+source "$TMPCFG"
+SHOLAT_TZ="${TIMEZONE:-}"
+cur_year="$(sholat_date +%Y)"
+cur_month="$(sholat_date +%m)"
+cur_file="$(sholat_month_file "$cur_year" "$cur_month")"
+if [[ -f "$cur_file" ]]; then
+    resolved_tz="$(jq -r '.location.timezone // empty' "$cur_file" 2>/dev/null)"
+    if [[ -n "$resolved_tz" ]]; then
+        TIMEZONE="$resolved_tz"
+    fi
 fi
 
-echo
-echo "Ditemukan:"
-echo "$DATA" | jq -r '.data[] | "\(.id)) \(.lokasi)"'
+{
+    printf 'PROVIDER=%q\n' "${PROVIDER:-aladhan}"
+    printf 'LOCATION_NAME=%q\n' "$LOCATION_NAME"
+    printf 'COUNTRY=%q\n' "$COUNTRY"
+    printf 'TIMEZONE=%q\n' "$TIMEZONE"
+    printf 'CALCULATION_METHOD=%q\n' "$CALCULATION_METHOD"
+    printf 'ASR_SCHOOL=%q\n' "$ASR_SCHOOL"
+} > "$TMPCFG"
 
-echo
-read -rp "Masukkan ID kota yang dipilih: " CITY_ID
-CITY_NAME=$(echo "$DATA" | jq -r --arg id "$CITY_ID" '.data[] | select(.id|tostring == $id) | .lokasi')
-
-if [[ -z "$CITY_NAME" ]]; then
-    echo "❌ ID tidak valid"
+if ! mv -f "$TMPCFG" "$CFG"; then
+    echo "❌ Gagal menyimpan config ke $CFG"
     exit 1
 fi
-
-# ======== Reset cache otomatis =========
-reset_cache
-
-# ======== Simpan config =========
-mkdir -p "$(dirname "$CFG")"
-cat > "$CFG" <<EOF
-CITY_ID=$CITY_ID
-CITY_NAME="$CITY_NAME"
-EOF
+trap - EXIT
 
 echo
-echo "✔ Kota disimpan: $CITY_NAME"
-
-# ======== Prefetch offline 30 hari =========
-prefetch_cache
-
-echo "🎉 Siap! Semua script sholat sekarang bisa offline penuh 30 hari."
+echo "✔ Lokasi disimpan: $LOCATION_NAME, $COUNTRY"
+echo "✔ Metode: $CALCULATION_METHOD • Asr school: $ASR_SCHOOL • Zona waktu: ${TIMEZONE:-sistem}"
+echo "🎉 Siap! Jadwal tersimpan lokal untuk 12 bulan ke depan."

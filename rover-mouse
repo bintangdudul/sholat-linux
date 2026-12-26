@@ -1,37 +1,43 @@
 #!/usr/bin/env bash
-
 # ===============================
 # Script Jadwal Sholat Hari Ini
 # ===============================
 
-CACHE_BASE="$HOME/.cache/sholat"
-TODAY=$(date +%Y-%m-%d)
-YEAR_MONTH=$(date +%Y-%m)
-NOW=$(date +%s)
+set -u
 
-CACHE_FILE="$CACHE_BASE/$YEAR_MONTH/$TODAY.json"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=sholat-common
+source "$SCRIPT_DIR/sholat-common"
 
-# ===== Cek apakah cache tersedia =====
-if [[ ! -f "$CACHE_FILE" ]]; then
-    echo "⛔ Jadwal sholat belum tersedia"
+sholat_require_deps jq date || exit 1
+
+if ! sholat_load_config; then
+    echo "⛔ Jadwal sholat belum tersedia (jalankan sholat-setup)"
     exit 0
 fi
 
-DATA=$(cat "$CACHE_FILE")
+sholat_resolve_timezone
 
-# ===== Ambil waktu sholat =====
-subuh=$(jq -r '.subuh' <<< "$DATA")
-terbit=$(jq -r '.terbit' <<< "$DATA")
-dzuhur=$(jq -r '.dzuhur' <<< "$DATA")
-ashar=$(jq -r '.ashar' <<< "$DATA")
-maghrib=$(jq -r '.maghrib' <<< "$DATA")
-isya=$(jq -r '.isya' <<< "$DATA")
+TODAY="$(sholat_today)"
+NOW="$(date +%s)"
+
+DAY_JSON="$(sholat_day_json "$TODAY" 2>/dev/null)" || {
+    echo "⛔ Jadwal sholat belum tersedia"
+    exit 0
+}
+
+subuh="$(jq -r '.fajr' <<< "$DAY_JSON")"
+terbit="$(jq -r '.sunrise' <<< "$DAY_JSON")"
+dzuhur="$(jq -r '.dhuhr' <<< "$DAY_JSON")"
+ashar="$(jq -r '.asr' <<< "$DAY_JSON")"
+maghrib="$(jq -r '.maghrib' <<< "$DAY_JSON")"
+isya="$(jq -r '.isha' <<< "$DAY_JSON")"
 
 # ===== Cari sholat berikutnya =====
 next=""
 for p in subuh dzuhur ashar maghrib isya; do
-    t=$(jq -r ".$p" <<< "$DATA")
-    ts=$(date -d "$t" +%s 2>/dev/null)
+    t="$(jq -r ".$p" <<< "$DAY_JSON")"
+    ts="$(sholat_date -d "$TODAY $t" +%s 2>/dev/null)" || continue
     if [[ $ts -gt $NOW ]]; then
         next="$p"
         break
@@ -48,8 +54,8 @@ echo "🕌 Jadwal Sholat Hari Ini"
 echo "────────────────────────"
 
 printf "%s Subuh    : %s\n"   "$(mark subuh)"   "$subuh"
-printf "  Terbit   : %s\n"       "$terbit"
-printf "%s Dzuhur   : %s\n"    "$(mark dzuhur)"  "$dzuhur"
-printf "%s Ashar    : %s\n"    "$(mark ashar)"   "$ashar"
-printf "%s Maghrib  : %s\n"    "$(mark maghrib)" "$maghrib"
-printf "%s Isya     : %s\n"    "$(mark isya)"    "$isya"
+printf "  Terbit   : %s\n"                   "$terbit"
+printf "%s Dzuhur   : %s\n"   "$(mark dzuhur)"  "$dzuhur"
+printf "%s Ashar    : %s\n"   "$(mark ashar)"   "$ashar"
+printf "%s Maghrib  : %s\n"   "$(mark maghrib)" "$maghrib"
+printf "%s Isya     : %s\n"   "$(mark isya)"    "$isya"

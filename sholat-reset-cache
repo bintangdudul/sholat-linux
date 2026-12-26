@@ -2,8 +2,8 @@
 
 CACHE="$HOME/.cache/sholat"
 
-echo "🧹 Reset cache sholat untuk kota baru"
-rm -rf "$CACHE"/*
+echo "🧹 Reset cache sholat"
+rm -rf "$CACHE"
 
 echo "✅ Semua cache lama telah dihapus"
-echo "Sekarang jalankan: sholat-prefetch 30 untuk kota baru"
+echo "Sekarang jalankan: sholat-setup (atau sholat-sync untuk mengambil ulang jadwal)"

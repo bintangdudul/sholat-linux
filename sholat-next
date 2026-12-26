@@ -1,101 +1,87 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# =======================================
+# Jadwal sholat berikutnya + notifikasi
+# =======================================
 
-CFG="$HOME/.config/sholat/config"
-CACHE_BASE="$HOME/.cache/sholat"
-NOTIF_DIR="$CACHE_BASE/notified"
+set -u
 
-[[ -f "$CFG" ]] || { echo "Jalankan sholat-setup"; exit 0; }
-source "$CFG"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=sholat-common
+source "$SCRIPT_DIR/sholat-common"
 
-TODAY=$(date +%Y-%m-%d)
-YEAR_MONTH=$(date +%Y-%m)
-NOW=$(date +%s)
+sholat_require_deps jq date || exit 1
 
-CACHE_DIR="$CACHE_BASE/$YEAR_MONTH"
-CACHE_FILE="$CACHE_DIR/$TODAY.json"
-
-mkdir -p "$CACHE_DIR" "$NOTIF_DIR"
-
-# ===============================
-# FETCH HARIAN (ONLINE → CACHE)
-# ===============================
-if [[ ! -f "$CACHE_FILE" ]]; then
-  DATA=$(curl -fsS \
-    --connect-timeout 2 --max-time 4 \
-    "https://api.myquran.com/v2/sholat/jadwal/$CITY_ID/$TODAY" \
-    2>/dev/null)
-
-  if echo "$DATA" | jq -e '.status == true' >/dev/null 2>&1; then
-    echo "$DATA" | jq '.data.jadwal
-      | {subuh, terbit, dzuhur, ashar, maghrib, isya}' \
-      > "$CACHE_FILE"
-  fi
+if ! sholat_load_config; then
+    echo "Jalankan sholat-setup"
+    exit 0
 fi
 
-# ===============================
-# OFFLINE MODE
-# ===============================
-if [[ ! -f "$CACHE_FILE" ]]; then
-  echo "⛔ Jadwal belum tersedia"
-  exit 0
-fi
+sholat_resolve_timezone
 
-DATA=$(cat "$CACHE_FILE")
+TODAY="$(sholat_today)"
+NOW="$(date +%s)"
+NOTIF_DIR="$CACHE_BASE/notified/$(sholat_location_slug)"
 
-# ===============================
-# PARSE JADWAL
-# ===============================
+DAY_JSON="$(sholat_day_json "$TODAY" 2>/dev/null)" || {
+    echo "⛔ Jadwal belum tersedia"
+    exit 0
+}
+
 declare -A prayers=(
-  [Subuh]="$(jq -r '.subuh' <<< "$DATA")"
-  [Terbit]="$(jq -r '.terbit' <<< "$DATA")"
-  [Dzuhur]="$(jq -r '.dzuhur' <<< "$DATA")"
-  [Ashar]="$(jq -r '.ashar' <<< "$DATA")"
-  [Maghrib]="$(jq -r '.maghrib' <<< "$DATA")"
-  [Isya]="$(jq -r '.isya' <<< "$DATA")"
+    [Subuh]="$(jq -r '.fajr' <<< "$DAY_JSON")"
+    [Terbit]="$(jq -r '.sunrise' <<< "$DAY_JSON")"
+    [Dzuhur]="$(jq -r '.dhuhr' <<< "$DAY_JSON")"
+    [Ashar]="$(jq -r '.asr' <<< "$DAY_JSON")"
+    [Maghrib]="$(jq -r '.maghrib' <<< "$DAY_JSON")"
+    [Isya]="$(jq -r '.isha' <<< "$DAY_JSON")"
 )
+
+mkdir -p "$NOTIF_DIR"
 
 # ===============================
 # NOTIF TEPAT WAKTU SHOLAT
 # ===============================
 notify_sholat() {
-  notify-send \
-    --urgency=critical \
-    --expire-time=0 \
-    "🕌 Waktu Sholat" \
-    "Saatnya sholat $1 ($2)"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send \
+            --urgency=critical \
+            --expire-time=0 \
+            "🕌 Waktu Sholat" \
+            "Saatnya sholat $1 ($2)" || true
+    fi
 }
 
 for name in Subuh Dzuhur Ashar Maghrib Isya; do
-  t="${prayers[$name]}"
-  ts=$(date -d "$TODAY $t" +%s 2>/dev/null) || continue
+    t="${prayers[$name]}"
+    ts="$(sholat_date -d "$TODAY $t" +%s 2>/dev/null)" || continue
 
-  flag="$NOTIF_DIR/$TODAY-$name"
+    flag="$NOTIF_DIR/$TODAY-$name"
 
-  if [[ $NOW -ge $ts && ! -f "$flag" ]]; then
-    notify_sholat "$name" "$t"
-    touch "$flag"
-  fi
+    if [[ $NOW -ge $ts && ! -f "$flag" ]]; then
+        notify_sholat "$name" "$t"
+        touch "$flag"
+    fi
 done
 
 # ===============================
 # ESTIMASI SHOLAT TERDEKAT
 # ===============================
 for name in Subuh Terbit Dzuhur Ashar Maghrib Isya; do
-  t="${prayers[$name]}"
-  ts=$(date -d "$TODAY $t" +%s 2>/dev/null)
+    t="${prayers[$name]}"
+    ts="$(sholat_date -d "$TODAY $t" +%s 2>/dev/null)" || continue
 
-  [[ $ts -le $NOW ]] && continue
+    [[ $ts -le $NOW ]] && continue
 
-  diff=$((ts - NOW))
-  jam=$((diff / 3600))
-  menit=$(((diff % 3600) / 60))
+    diff=$((ts - NOW))
+    jam=$((diff / 3600))
+    menit=$(((diff % 3600) / 60))
 
-  if [[ $jam -gt 0 ]]; then
-    echo "$name • $jam jam $menit menit"
-  else
-    echo "$name • $menit menit"
-  fi
-  exit 0
+    if [[ $jam -gt 0 ]]; then
+        echo "$name • $jam jam $menit menit"
+    else
+        echo "$name • $menit menit"
+    fi
+    exit 0
 done
 
 echo "Semua sholat hari ini sudah lewat"
