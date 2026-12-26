@@ -6,9 +6,11 @@ CLI jadwal sholat akurat untuk Linux.
 Cocok untuk KDE Panel, GNOME, Waybar, i3, dll.
 
 ## Fitur
-- Akurat (berbasis kota resmi MyQuran)
-- Setup 1x, otomatis reset cache & prefetch 30 hari
-- Offline-ready → bisa digunakan tanpa koneksi internet
+- Jadwal berbasis kota + negara, diambil dari API AlAdhan
+- Saran otomatis untuk typo nama kota/negara (indeks lokal GeoNames)
+- Setup 1x, langsung mengunduh kalender 12 bulan ke depan
+- Offline-ready → jadwal dibaca dari cache lokal
+- Tidak ada perhitungan waktu sholat manual di aplikasi
 - Output 1 baris (panel friendly)
 - Cross-distro
 
@@ -16,6 +18,7 @@ Cocok untuk KDE Panel, GNOME, Waybar, i3, dll.
 - bash
 - curl
 - jq
+- gzip & awk (untuk saran lokasi lokal, umumnya sudah tersedia)
 - date (standar di Linux)
 
 ### Install dependency
@@ -45,13 +48,22 @@ Jalankan:
 sholat-setup
 ```
 Langkah-langkah:
-1. Masukkan nama kota (contoh: Sleman, Bandung)
-2. Pilih ID kota yang muncul
-3. Script otomatis:
-    - Reset cache lama
-    - Simpan config kota baru (~/.config/sholat/config)
-    - Prefetch jadwal sholat 30 hari → siap offline
-Setelah setup selesai, script utama bisa langsung dijalankan tanpa internet.
+1. Masukkan negara, lalu kota
+   - Jika ada typo, script menampilkan daftar saran yang mungkin dimaksud
+   - Pilih nomor saran, atau tekan Enter untuk mengetik ulang
+2. Zona waktu IANA otomatis terisi dari data kota, bisa diubah manual
+3. Pilih metode perhitungan (mis. `4` untuk Umm al-Qura, `20` untuk KEMENAG)
+4. Pilih Asr school (`0` untuk Shafi/Maliki/Hanbali, `1` untuk Hanafi)
+5. Script akan:
+    - Memvalidasi lokasi ke AlAdhan
+    - Mengunduh kalender 12 bulan ke depan
+    - Memvalidasi respons API sebelum disimpan
+    - Menyimpan config di `~/.config/sholat/config`
+    - Menyimpan cache di `~/.cache/sholat/<lokasi>/YYYY-MM.json`
+
+Jika lokasi tidak dikenali, typo, atau terjadi gangguan jaringan, script
+menampilkan error yang spesifik dan meminta pilihan ulang. Konfigurasi lama
+tidak ditimpa jika pengunduhan jadwal gagal.
 
 ### Cara Pakai Script Utama
 Jalankan:
@@ -60,18 +72,46 @@ sholat-next
 ```
 Output contoh:
 ```
-Dzuhur 1 Jam 15 menit lagi
+Dzuhur • 1 jam 15 menit
 ```
-- Script tetap bekerja offline selama 30 hari setelah prefetch.
+- Script tetap bekerja offline selama kalender bulan berjalan sudah tersimpan.
 - Cocok untuk widget di KDE/Plasma, Waybar, i3, atau panel Linux lainnya.
+
+### Sinkronisasi Berkala
+Jalankan manual:
+```
+sholat-sync
+```
+- Memastikan kalender bulan berjalan dan 12 bulan ke depan tersedia.
+- Hanya mengunduh bulan yang belum ada atau tidak valid.
+- Aman dijalankan saat offline: cache yang sudah valid tidak ditimpa.
+- Error diklasifikasikan (`LOCATION_UNRESOLVED`, `NETWORK_ERROR`, `TIMEOUT`,
+  `API_HTTP_ERROR`, `API_SERVER_ERROR`, `API_RESPONSE_INVALID`,
+  `NORMALIZATION_ERROR`, `INCOMPLETE_MONTH`, `STORAGE_ERROR`, `CONFIG_ERROR`).
+- Retry terbatas hanya untuk gangguan jaringan/timeout/5xx non-geocoding.
+- Cocok dijadwalkan dengan cron atau systemd timer, misalnya:
+```
+0 3 * * * ~/.local/bin/sholat-sync --quiet
+```
 
 ### Reset Cache Manual
 Jika ingin hapus semua cache:
 ```
 sholat-reset-cache
 ```
-- Cache disimpan di ~/.cache/sholat/YYYY-MM/*.json
-- Biasanya tidak perlu, karena sholat-setup sudah otomatis reset cache saat ganti kota.
+- Cache disimpan di `~/.cache/sholat/<lokasi>/YYYY-MM.json`
+- Biasanya tidak perlu, karena `sholat-setup` mempertahankan cache lokasi lama sampai lokasi baru berhasil divalidasi.
+
+### Pengujian
+Jalankan pengujian lokal tanpa jaringan:
+```
+./tests/test-sync-errors.sh
+```
+
+### Data Lokasi
+Daftar saran kota/negara disimpan di `data/locations.tsv.gz` dan dibangun dari
+dataset publik [GeoNames](https://www.geonames.org/) dengan lisensi
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ## ❤️ Donation
 

@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+# =======================================
+# Sinkronisasi kalender jadwal sholat
+# Provider MVP: AlAdhan
+# =======================================
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=sholat-common
+source "$SCRIPT_DIR/sholat-common"
+
+MONTHS=12
+FORCE=0
+QUIET=0
+COOLDOWN="${SHOLAT_SYNC_COOLDOWN:-900}"
+CONNECT_TIMEOUT="${SHOLAT_CONNECT_TIMEOUT:-5}"
+MAX_TIME="${SHOLAT_MAX_TIME:-30}"
+MAX_ATTEMPTS="${SHOLAT_SYNC_RETRIES:-2}"
+RETRY_DELAY="${SHOLAT_RETRY_DELAY:-1}"
+
+EXIT_CONFIG=3
+EXIT_LOCATION=4
+EXIT_NETWORK=5
+EXIT_API=6
+EXIT_DATA=7
+EXIT_STORAGE=8
+
+LAST_ERR_KIND=""
+LAST_ERR_MSG=""
+LAST_ERR_CODE=0
+HTTP_CODE=""
+CURL_RC=0
+CURL_ERR=""
+
+usage() {
+    cat <<'EOF'
+Usage: sholat-sync [--months N] [--force] [--quiet]
+
+  --months N   Jumlah bulan ke depan yang dipastikan tersedia (default: 12)
+  --force      Unduh ulang walaupun cache bulan tersebut sudah valid
+  --quiet      Kurangi output (cocok untuk cron/systemd timer)
+
+Environment:
+  SHOLAT_CFG              Path config (default: ~/.config/sholat/config)
+  SHOLAT_SYNC_COOLDOWN    Detik menunggu setelah kegagalan jaringan (default: 900)
+  SHOLAT_SYNC_RETRIES     Jumlah percobaan untuk gangguan jaringan/5xx (default: 2)
+  SHOLAT_RETRY_DELAY      Jeda antar percobaan dalam detik (default: 1)
+  SHOLAT_CONNECT_TIMEOUT  Timeout koneksi curl (default: 5)
+  SHOLAT_MAX_TIME         Timeout total curl (default: 30)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --months)
+            MONTHS="${2:-}"
+            shift 2
+            ;;
+        --force)
+            FORCE=1
+            shift
+            ;;
+        --quiet)
+            QUIET=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Opsi tidak dikenal: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! [[ "$MONTHS" =~ ^[0-9]+$ ]] || (( MONTHS < 1 )); then
+    echo "Nilai --months harus bilangan positif" >&2
+    exit 2
+fi
+
+[[ "$COOLDOWN" =~ ^[0-9]+$ ]] || COOLDOWN=900
+[[ "$CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] || CONNECT_TIMEOUT=5
+[[ "$MAX_TIME" =~ ^[0-9]+$ ]] || MAX_TIME=30
+[[ "$MAX_ATTEMPTS" =~ ^[0-9]+$ ]] || MAX_ATTEMPTS=2
+(( MAX_ATTEMPTS >= 1 )) || MAX_ATTEMPTS=1
+[[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || RETRY_DELAY=1
+
+log() {
+    (( QUIET )) || echo "$@"
+}
+
+warn() {
+    echo "$@" >&2
+}
+
+sholat_require_deps curl jq date mktemp || exit 1
+
+if ! sholat_load_config; then
+    warn "[CONFIG_ERROR] Konfigurasi belum ada. Jalankan sholat-setup terlebih dahulu."
+    exit "$EXIT_CONFIG"
+fi
+
+if [[ -z "${LOCATION_NAME:-}" || -z "${COUNTRY:-}" ]]; then
+    warn "[CONFIG_ERROR] LOCATION_NAME dan COUNTRY wajib diisi di $CFG"
+    exit "$EXIT_CONFIG"
+fi
+
+if ! [[ "${CALCULATION_METHOD:-}" =~ ^[0-9]+$ ]]; then
+    warn "[CONFIG_ERROR] CALCULATION_METHOD harus berupa angka"
+    exit "$EXIT_CONFIG"
+fi
+
+if [[ "${ASR_SCHOOL:-}" != "0" && "${ASR_SCHOOL:-}" != "1" ]]; then
+    warn "[CONFIG_ERROR] ASR_SCHOOL harus 0 atau 1"
+    exit "$EXIT_CONFIG"
+fi
+
+sholat_resolve_timezone
+
+exit_code_for_error() {
+    case "$1" in
+        CONFIG_ERROR) echo "$EXIT_CONFIG" ;;
+        LOCATION_UNRESOLVED) echo "$EXIT_LOCATION" ;;
+        NETWORK_ERROR|TIMEOUT) echo "$EXIT_NETWORK" ;;
+        API_HTTP_ERROR|API_SERVER_ERROR|API_RESPONSE_INVALID) echo "$EXIT_API" ;;
+        NORMALIZATION_ERROR|INCOMPLETE_MONTH) echo "$EXIT_DATA" ;;
+        STORAGE_ERROR) echo "$EXIT_STORAGE" ;;
+        *) echo 1 ;;
+    esac
+}
+
+is_retryable_error() {
+    case "$1" in
+        NETWORK_ERROR|TIMEOUT|API_SERVER_ERROR) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_network_failure() {
+    case "$1" in
+        NETWORK_ERROR|TIMEOUT|API_SERVER_ERROR) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------
+# HTTP + provider abstraction (tipis; MVP hanya AlAdhan)
+# ---------------------------------------------------------
+http_get() {
+    local url="$1" body_file="$2" err_file="$3"
+    local code
+
+    code="$(curl -sS \
+        --connect-timeout "$CONNECT_TIMEOUT" \
+        --max-time "$MAX_TIME" \
+        -o "$body_file" \
+        -w '%{http_code}' \
+        "$url" 2>"$err_file")"
+    CURL_RC=$?
+    HTTP_CODE="$code"
+    CURL_ERR="$(cat "$err_file" 2>/dev/null || true)"
+}
+
+provider_fetch_month() {
+    local year="$1" month="$2" body_file="$3" err_file="$4"
+    local provider="${PROVIDER:-aladhan}"
+
+    case "$provider" in
+        aladhan)
+            aladhan_fetch_month "$year" "$month" "$body_file" "$err_file"
+            ;;
+        *)
+            LAST_ERR_KIND="CONFIG_ERROR"
+            LAST_ERR_MSG="Provider tidak didukung: $provider"
+            return 2
+            ;;
+    esac
+}
+
+aladhan_fetch_month() {
+    local year="$1" month="$2" body_file="$3" err_file="$4"
+    local city country url
+
+    city="$(jq -rn --arg v "$LOCATION_NAME" '$v | @uri')"
+    country="$(jq -rn --arg v "$COUNTRY" '$v | @uri')"
+    url="https://api.aladhan.com/v1/calendarByCity/${year}/${month}?city=${city}&country=${country}&method=${CALCULATION_METHOD}&school=${ASR_SCHOOL}"
+
+    http_get "$url" "$body_file" "$err_file"
+}
+
+classify_failure() {
+    local body_file="$1"
+    local api_code api_status api_data
+
+    LAST_ERR_KIND=""
+    LAST_ERR_MSG=""
+
+    if (( CURL_RC != 0 )); then
+        if (( CURL_RC == 28 )); then
+            LAST_ERR_KIND="TIMEOUT"
+        else
+            LAST_ERR_KIND="NETWORK_ERROR"
+        fi
+        LAST_ERR_MSG="${CURL_ERR:-curl gagal (exit $CURL_RC)}"
+        return 1
+    fi
+
+    if ! jq -e . "$body_file" >/dev/null 2>&1; then
+        LAST_ERR_KIND="API_RESPONSE_INVALID"
+        LAST_ERR_MSG="Respons bukan JSON valid (HTTP ${HTTP_CODE:-?})"
+        return 1
+    fi
+
+    api_code="$(jq -r '.code // empty' "$body_file" 2>/dev/null)"
+    api_status="$(jq -r '.status // empty' "$body_file" 2>/dev/null)"
+    api_data="$(jq -r '.data // empty' "$body_file" 2>/dev/null)"
+
+    if [[ "$api_code" == "503" ]] && printf '%s' "$api_data" | grep -qi 'geocod'; then
+        LAST_ERR_KIND="LOCATION_UNRESOLVED"
+        LAST_ERR_MSG="$api_data"
+        return 1
+    fi
+
+    if [[ "$api_code" == "200" && "$api_status" == "OK" ]]; then
+        if ! jq -e '.data | type == "array" and length > 0' "$body_file" >/dev/null 2>&1; then
+            LAST_ERR_KIND="API_RESPONSE_INVALID"
+            LAST_ERR_MSG="Data kalender kosong atau bukan array"
+            return 1
+        fi
+        if ! jq -e '.data | length >= 28' "$body_file" >/dev/null 2>&1; then
+            LAST_ERR_KIND="INCOMPLETE_MONTH"
+            LAST_ERR_MSG="Data kalender kurang dari 28 hari"
+            return 1
+        fi
+        return 0
+    fi
+
+    if [[ "${HTTP_CODE:-}" =~ ^5 ]] || [[ "${api_code:-}" =~ ^5 ]]; then
+        LAST_ERR_KIND="API_SERVER_ERROR"
+    else
+        LAST_ERR_KIND="API_HTTP_ERROR"
+    fi
+    LAST_ERR_MSG="HTTP ${HTTP_CODE:-?} / API ${api_code:-?}: ${api_data:-$api_status}"
+    return 1
+}
+
+normalize_aladhan_month() {
+    local body_file="$1" year="$2" month="$3"
+    local fetched_at
+    fetched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    jq --arg city "$LOCATION_NAME" \
+        --arg country "$COUNTRY" \
+        --arg fallback_tz "$TIMEZONE" \
+        --arg provider "${PROVIDER:-aladhan}" \
+        --arg method "$CALCULATION_METHOD" \
+        --arg school "$ASR_SCHOOL" \
+        --arg fetched_at "$fetched_at" \
+        --argjson year "$((10#$year))" \
+        --argjson month "$((10#$month))" '
+        def clean_time:
+            (split(" ")[0]) as $t
+            | if ($t | test("^([01][0-9]|2[0-3]):[0-5][0-9]$")) then $t
+              else error("waktu tidak valid: \($t)") end;
+
+        def day_key:
+            split("-") as $p
+            | if ($p | length) == 3
+                and ($p[2] | test("^[0-9]{4}$"))
+                and ($p[1] | test("^(0[1-9]|1[0-2])$"))
+                and ($p[0] | test("^(0[1-9]|[12][0-9]|3[01])$"))
+              then "\($p[2])-\($p[1])-\($p[0])"
+              else error("tanggal tidak valid: \(.)") end;
+
+        .data as $days
+        | if ($days | length) < 28 then
+            error("data kalender tidak lengkap")
+          else . end
+        | ($days[0].meta.timezone // "") as $api_tz
+        | ($days[0].meta.method.id // ($method | tonumber)) as $api_method
+        | {
+            provider: $provider,
+            location: {
+              city: $city,
+              country: $country,
+              timezone: (if ($api_tz | length) > 0 then $api_tz else $fallback_tz end)
+            },
+            method: $api_method,
+            school: ($school | tonumber),
+            year: $year,
+            month: $month,
+            timings: (
+              $days
+              | map({
+                  key: (.date.gregorian.date | day_key),
+                  value: {
+                    fajr: (.timings.Fajr | clean_time),
+                    sunrise: (.timings.Sunrise | clean_time),
+                    dhuhr: (.timings.Dhuhr | clean_time),
+                    asr: (.timings.Asr | clean_time),
+                    maghrib: (.timings.Maghrib | clean_time),
+                    isha: (.timings.Isha | clean_time)
+                  }
+                })
+              | from_entries
+            ),
+            fetched_at: $fetched_at
+          }
+        | if (.location.timezone | length) == 0 then
+            error("timezone tidak tersedia")
+          else . end
+    ' "$body_file"
+}
+
+fetch_and_store_month() {
+    local year="$1" month="$2"
+    local label file dir body_file err_file out_tmp provider_rc attempt ok
+    local normalized
+
+    label="${year}-$(printf '%02d' "$((10#$month))")"
+    file="$(sholat_month_file "$year" "$month")"
+    dir="$(dirname "$file")"
+
+    if (( ! FORCE )) && sholat_month_valid "$file" "$year" "$month"; then
+        return 0
+    fi
+
+    if ! mkdir -p "$dir"; then
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Tidak dapat membuat direktori $dir"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        return 1
+    fi
+
+    body_file="$(mktemp "${TMPDIR:-/tmp}/sholat-body.XXXXXX")" || {
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Tidak dapat membuat file sementara body"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        return 1
+    }
+    err_file="$(mktemp "${TMPDIR:-/tmp}/sholat-err.XXXXXX")" || {
+        rm -f "$body_file"
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Tidak dapat membuat file sementara error"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        return 1
+    }
+
+    ok=0
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+        provider_fetch_month "$year" "$month" "$body_file" "$err_file"
+        provider_rc=$?
+
+        if (( provider_rc == 2 )); then
+            break
+        fi
+
+        if classify_failure "$body_file"; then
+            ok=1
+            break
+        fi
+
+        if (( attempt < MAX_ATTEMPTS )) && is_retryable_error "$LAST_ERR_KIND"; then
+            warn "↻ Gagal mengambil ${label} (${LAST_ERR_KIND}), mencoba ulang (${attempt}/${MAX_ATTEMPTS})..."
+            sleep "$RETRY_DELAY"
+            continue
+        fi
+        break
+    done
+
+    if (( ! ok )); then
+        LAST_ERR_CODE="$(exit_code_for_error "$LAST_ERR_KIND")"
+        rm -f "$body_file" "$err_file"
+        return 1
+    fi
+
+    out_tmp="$(mktemp "$dir/.${label}.XXXXXX")" || {
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Tidak dapat membuat file sementara cache di $dir"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        rm -f "$body_file" "$err_file"
+        return 1
+    }
+
+    if ! normalized="$(normalize_aladhan_month "$body_file" "$year" "$month" 2>/dev/null)"; then
+        LAST_ERR_KIND="NORMALIZATION_ERROR"
+        LAST_ERR_MSG="Gagal menormalisasi kalender $label"
+        LAST_ERR_CODE="$EXIT_DATA"
+        rm -f "$body_file" "$err_file" "$out_tmp"
+        return 1
+    fi
+
+    if ! printf '%s\n' "$normalized" > "$out_tmp"; then
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Gagal menulis cache sementara $out_tmp"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        rm -f "$body_file" "$err_file" "$out_tmp"
+        return 1
+    fi
+
+    if ! jq -e '.timings | type == "object" and length >= 28' "$out_tmp" >/dev/null 2>&1; then
+        LAST_ERR_KIND="INCOMPLETE_MONTH"
+        LAST_ERR_MSG="Kalender hasil normalisasi tidak lengkap"
+        LAST_ERR_CODE="$EXIT_DATA"
+        rm -f "$body_file" "$err_file" "$out_tmp"
+        return 1
+    fi
+
+    rm -f "$body_file" "$err_file"
+
+    if ! mv -f "$out_tmp" "$file"; then
+        LAST_ERR_KIND="STORAGE_ERROR"
+        LAST_ERR_MSG="Gagal memindahkan cache ke $file"
+        LAST_ERR_CODE="$EXIT_STORAGE"
+        rm -f "$out_tmp"
+        return 1
+    fi
+
+    return 0
+}
+
+print_error() {
+    local label="$1"
+    case "$LAST_ERR_KIND" in
+        LOCATION_UNRESOLVED)
+            warn "❌ [LOCATION_UNRESOLVED] AlAdhan tidak mengenali lokasi \"${LOCATION_NAME}, ${COUNTRY}\"."
+            warn "   Kemungkinan nama kota/negara kurang lengkap atau typo. Jalankan sholat-setup untuk memilih dari saran."
+            ;;
+        NETWORK_ERROR|TIMEOUT)
+            warn "❌ [${LAST_ERR_KIND}] Gagal menghubungi AlAdhan untuk ${label}: ${LAST_ERR_MSG}"
+            ;;
+        API_HTTP_ERROR|API_SERVER_ERROR)
+            warn "❌ [${LAST_ERR_KIND}] API error saat mengambil ${label}: ${LAST_ERR_MSG}"
+            ;;
+        API_RESPONSE_INVALID)
+            warn "❌ [API_RESPONSE_INVALID] Respons AlAdhan tidak valid untuk ${label}: ${LAST_ERR_MSG}"
+            ;;
+        NORMALIZATION_ERROR)
+            warn "❌ [NORMALIZATION_ERROR] ${LAST_ERR_MSG}"
+            ;;
+        INCOMPLETE_MONTH)
+            warn "❌ [INCOMPLETE_MONTH] ${LAST_ERR_MSG}"
+            ;;
+        STORAGE_ERROR)
+            warn "❌ [STORAGE_ERROR] ${LAST_ERR_MSG}"
+            ;;
+        CONFIG_ERROR)
+            warn "❌ [CONFIG_ERROR] ${LAST_ERR_MSG}"
+            ;;
+        *)
+            warn "❌ [${LAST_ERR_KIND:-ERROR}] ${LAST_ERR_MSG:-Gagal mengambil ${label}}"
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------
+# Loop sinkronisasi
+# ---------------------------------------------------------
+base_year="$(sholat_date +%Y)"
+base_month="$(sholat_date +%m)"
+start_date="${base_year}-${base_month}-01"
+
+marker="$CACHE_BASE/.sync-failed"
+mkdir -p "$CACHE_BASE" || {
+    warn "❌ [STORAGE_ERROR] Tidak dapat membuat direktori cache $CACHE_BASE"
+    exit "$EXIT_STORAGE"
+}
+
+skip_network=0
+if (( ! FORCE )) && [[ -f "$marker" ]]; then
+    last_fail="$(cat "$marker" 2>/dev/null || echo 0)"
+    now="$(date +%s)"
+    if [[ "$last_fail" =~ ^[0-9]+$ ]] && (( now - last_fail < COOLDOWN )); then
+        skip_network=1
+        log "⏳ Kegagalan jaringan sebelumnya masih dalam cooldown; memakai cache lokal."
+    fi
+fi
+
+for ((i = 0; i < MONTHS; i++)); do
+    read -r year month < <(sholat_date -d "$start_date +${i} month" "+%Y %m")
+    label="${year}-$(printf '%02d' "$((10#$month))")"
+    file="$(sholat_month_file "$year" "$month")"
+
+    if (( ! FORCE )) && sholat_month_valid "$file" "$year" "$month"; then
+        log "✓ ${label} sudah tersedia"
+        continue
+    fi
+
+    if (( skip_network )); then
+        log "⏳ ${label} dilewati (cooldown)"
+        continue
+    fi
+
+    if fetch_and_store_month "$year" "$month"; then
+        rm -f "$marker"
+        log "⬇ ${label} tersimpan"
+    else
+        print_error "$label"
+        if is_network_failure "$LAST_ERR_KIND"; then
+            date +%s > "$marker"
+        fi
+        break
+    fi
+done
+
+current_file="$(sholat_month_file "$base_year" "$base_month")"
+if [[ -n "$LAST_ERR_KIND" ]] && (( LAST_ERR_CODE != 0 )); then
+    if sholat_month_valid "$current_file" "$base_year" "$base_month"; then
+        log "ℹ Cache bulan berjalan tetap tersedia dan tidak diubah"
+    fi
+    exit "$LAST_ERR_CODE"
+fi
+
+if sholat_month_valid "$current_file" "$base_year" "$base_month"; then
+    log "✅ Jadwal bulan berjalan tersedia secara lokal"
+    exit 0
+fi
+
+warn "⛔ Jadwal bulan berjalan belum tersedia"
+exit "$EXIT_DATA"

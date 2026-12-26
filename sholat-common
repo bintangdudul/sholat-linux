@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# =======================================
+# Helper bersama untuk sholat-linux
+# Di-source oleh script lain.
+# =======================================
+
+SHOLAT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CFG="${SHOLAT_CFG:-$HOME/.config/sholat/config}"
+CACHE_BASE="$HOME/.cache/sholat"
+
+sholat_require_deps() {
+    local cmd
+    for cmd in "$@"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "$cmd belum terinstall" >&2
+            return 1
+        fi
+    done
+}
+
+sholat_load_config() {
+    [[ -f "$CFG" ]] || return 1
+
+    # shellcheck disable=SC1090
+    source "$CFG"
+
+    : "${PROVIDER:=aladhan}"
+    : "${LOCATION_NAME:=}"
+    : "${COUNTRY:=}"
+    : "${TIMEZONE:=}"
+    : "${CALCULATION_METHOD:=4}"
+    : "${ASR_SCHOOL:=0}"
+
+    SHOLAT_TZ="$TIMEZONE"
+}
+
+sholat_location_slug() {
+    local raw="${PROVIDER:-aladhan}-${LOCATION_NAME:-}-${COUNTRY:-}-m${CALCULATION_METHOD:-4}-s${ASR_SCHOOL:-0}"
+    printf '%s' "$raw" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+sholat_cache_root() {
+    printf '%s/%s\n' "$CACHE_BASE" "$(sholat_location_slug)"
+}
+
+sholat_month_file() {
+    local year="$1" month="$2"
+    printf '%s/%04d-%02d.json\n' "$(sholat_cache_root)" "$((10#$year))" "$((10#$month))"
+}
+
+# Jalankan date dengan zona waktu lokasi (IANA), tetap menghormati DST.
+sholat_date() {
+    if [[ -n "${SHOLAT_TZ:-}" ]]; then
+        TZ="$SHOLAT_TZ" date "$@"
+    else
+        date "$@"
+    fi
+}
+
+sholat_today() {
+    sholat_date +%Y-%m-%d
+}
+
+sholat_resolve_timezone() {
+    if [[ -z "${TIMEZONE:-}" ]]; then
+        local year month file
+        year="$(date +%Y)"
+        month="$(date +%m)"
+        file="$(sholat_month_file "$year" "$month")"
+        if [[ -f "$file" ]]; then
+            TIMEZONE="$(jq -r '.location.timezone // empty' "$file" 2>/dev/null)"
+        fi
+    fi
+    SHOLAT_TZ="${TIMEZONE:-}"
+}
+
+sholat_month_valid() {
+    local file="$1" year="$2" month="$3"
+    [[ -f "$file" ]] || return 1
+    jq -e --argjson y "$((10#$year))" --argjson m "$((10#$month))" '
+        .year == $y
+        and .month == $m
+        and (.timings | type == "object" and length >= 28)
+    ' "$file" >/dev/null 2>&1
+}
+
+sholat_day_json() {
+    local day="$1"
+    local year="${day:0:4}" month="${day:5:2}"
+    local file
+    file="$(sholat_month_file "$year" "$month")"
+    [[ -f "$file" ]] || return 1
+    jq -ce --arg d "$day" '.timings[$d] // empty' "$file" 2>/dev/null
+}
+
+sholat_trim() {
+    printf '%s' "$1" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g'
+}
+
+sholat_data_file() {
+    local candidate
+    if [[ -n "${SHOLAT_DATA_FILE:-}" && -f "$SHOLAT_DATA_FILE" ]]; then
+        printf '%s\n' "$SHOLAT_DATA_FILE"
+        return 0
+    fi
+    for candidate in \
+        "$SHOLAT_SCRIPT_DIR/data/locations.tsv.gz" \
+        "$HOME/.local/share/sholat/locations.tsv.gz"; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# sholat_suggest country|city <query> [country] [limit]
+# Output:
+#   country -> nama negara per baris
+#   city    -> kota<TAB>negara<TAB>zona waktu per baris
+sholat_suggest() {
+    local mode="$1" query="$2" country="${3:-}" limit="${4:-5}"
+    local data_file
+
+    data_file="$(sholat_data_file)" || return 1
+    command -v gzip >/dev/null 2>&1 || return 1
+    command -v awk >/dev/null 2>&1 || return 1
+
+    gzip -dc "$data_file" | awk -F'\t' \
+        -v mode="$mode" -v query="$query" -v country="$country" -v limit="$limit" '
+        function norm(s,  t) {
+            t = tolower(s)
+            gsub(/[^a-z0-9]+/, " ", t)
+            sub(/^ +/, "", t)
+            sub(/ +$/, "", t)
+            return t
+        }
+
+        function lev(a, b,  la, lb, i, j, cost, v1, v2, v3, m, prev, curr) {
+            la = length(a); lb = length(b)
+            if (la == 0) return lb
+            if (lb == 0) return la
+            for (j = 0; j <= lb; j++) prev[j] = j
+            for (i = 1; i <= la; i++) {
+                curr[0] = i
+                for (j = 1; j <= lb; j++) {
+                    cost = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+                    v1 = prev[j] + 1
+                    v2 = curr[j - 1] + 1
+                    v3 = prev[j - 1] + cost
+                    m = v1
+                    if (v2 < m) m = v2
+                    if (v3 < m) m = v3
+                    curr[j] = m
+                }
+                for (j = 0; j <= lb; j++) prev[j] = curr[j]
+            }
+            return prev[lb]
+        }
+
+        function score(q, c,  d, lq, lc, maxd) {
+            if (q == "") return -1
+            if (q == c) return 0
+            lq = length(q); lc = length(c)
+            if (index(c, q) == 1) return 1 + (lc - lq) * 0.01
+            if (index(c, q) > 0) return 2 + (lc - lq) * 0.001
+            d = lev(q, c)
+            maxd = int((lq > lc ? lq : lc) / 3) + 1
+            if (maxd < 2) maxd = 2
+            if (d <= maxd) return 3 + d * 0.1
+            return -1
+        }
+
+        function better(s1, p1, n1, c1, z1, s2, p2, n2, c2, z2) {
+            if (s1 != s2) return s1 < s2
+            if (p1 != p2) return p1 > p2
+            if (n1 != n2) return n1 < n2
+            if (c1 != c2) return c1 < c2
+            return z1 < z2
+        }
+
+        function add_city(sc, pop, name, ctry, tz,  pos) {
+            if (limit <= 0) return
+            if (n < limit) {
+                n++
+                pos = n
+            } else {
+                if (!better(sc, pop, name, ctry, tz, tscore[n], tpop[n], tname[n], tcountry[n], ttz[n])) return
+                pos = n
+            }
+            while (pos > 1 && better(sc, pop, name, ctry, tz, tscore[pos - 1], tpop[pos - 1], tname[pos - 1], tcountry[pos - 1], ttz[pos - 1])) {
+                tscore[pos] = tscore[pos - 1]
+                tpop[pos] = tpop[pos - 1]
+                tname[pos] = tname[pos - 1]
+                tcountry[pos] = tcountry[pos - 1]
+                ttz[pos] = ttz[pos - 1]
+                pos--
+            }
+            tscore[pos] = sc
+            tpop[pos] = pop
+            tname[pos] = name
+            tcountry[pos] = ctry
+            ttz[pos] = tz
+        }
+
+        BEGIN {
+            q = norm(query)
+            cfilter = tolower(country)
+            n = 0
+        }
+
+        mode == "country" {
+            if ($1 == "A") {
+                if (q == norm($2)) {
+                    alias_exact[$3] = 1
+                }
+                next
+            }
+            if ($1 != "C") next
+            name = $2
+            if (name in alias_exact) {
+                cscore[name] = -1
+            } else {
+                sc = score(q, norm(name))
+                if (sc < 0) next
+                if (!(name in cscore) || sc < cscore[name]) cscore[name] = sc
+            }
+            next
+        }
+
+        mode == "city" {
+            if ($1 != "L") next
+            name = $2; ctry = $3; tz = $4; pop = $5 + 0
+            if (cfilter != "" && tolower(ctry) != cfilter) next
+            sc = score(q, norm(name))
+            if (sc < 0) next
+            add_city(sc, pop, name, ctry, tz)
+            next
+        }
+
+        END {
+            if (mode == "country") {
+                for (i = 1; i <= limit; i++) {
+                    best = ""
+                    for (name in cscore) {
+                        if (name in used) continue
+                        if (best == "" || cscore[name] < cscore[best] || (cscore[name] == cscore[best] && name < best)) {
+                            best = name
+                        }
+                    }
+                    if (best == "") break
+                    used[best] = 1
+                    print best
+                }
+            } else if (mode == "city") {
+                for (i = 1; i <= n; i++) {
+                    print tname[i] "\t" tcountry[i] "\t" ttz[i]
+                }
+            }
+        }
+    '
+}
